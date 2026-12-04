@@ -1,0 +1,10 @@
+__pycache__/
+.venv/
+venv/
+.idea/
+*.py[cod]
+.env
+.DS_Store
+data/*.csv
+data/*.json
+data/*.png
