@@ -15,6 +15,35 @@ def read_rows(path: Path):
         return list(csv.DictReader(handle))
 
 
+def configure_chinese_font(matplotlib):
+    """Configure a local Windows CJK font without changing chart text."""
+    from matplotlib import font_manager
+
+    candidates = [
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    ]
+    for font_path in candidates:
+        if not Path(font_path).exists():
+            continue
+        try:
+            font_manager.fontManager.addfont(font_path)
+            font_name = font_manager.FontProperties(fname=font_path).get_name()
+            matplotlib.rcParams["font.family"] = [font_name]
+            matplotlib.rcParams["axes.unicode_minus"] = False
+            return font_name
+        except (OSError, RuntimeError, KeyError):
+            continue
+    matplotlib.rcParams["font.family"] = ["DejaVu Sans"]
+    matplotlib.rcParams["axes.unicode_minus"] = False
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Analyze public recruitment announcement CSV")
     parser.add_argument("--input", type=Path, default=Path("data/job_records.csv"))
@@ -55,7 +84,13 @@ def main() -> int:
     try:
         import matplotlib
         matplotlib.use("Agg", force=True)
+        font_name = configure_chinese_font(matplotlib)
+        if font_name:
+            print(f"Chinese chart font configured: {font_name}")
+        else:
+            print("WARNING: no CJK font found; Chinese chart labels may not render.")
         import matplotlib.pyplot as plt
+
         args.output.mkdir(parents=True, exist_ok=True)
         counts = Counter((row.get("publish_date") or "未填写")[:7] for row in rows)
         labels, values = zip(*counts.most_common())
