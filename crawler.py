@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Polite public-job listing crawler with robots.txt enforcement."""
-
+"""Polite public-job crawler with pagination checks and robots.txt enforcement."""
 from __future__ import annotations
 
 import argparse
@@ -15,7 +14,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
-from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
 
 import requests
@@ -23,13 +22,12 @@ from bs4 import BeautifulSoup
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-DEFAULT_LIST_URL = "http://job.mohrss.gov.cn/cjobs/jobinfolist/listJobinfolistIndex"
+DEFAULT_LIST_URL = "http://job.mohrss.gov.cn/cjobs/lkysudiZ?pageNO=1&GJ=&job="
 USER_AGENT = "StudentResearchCrawler/1.0 (educational use; low request rate)"
-FIELDS = [
-    "job_title", "employer", "region", "salary", "publish_date",
-    "education", "employment_type", "description", "detail_url", "crawl_time",
-]
-CONTENT_FIELDS = FIELDS[:8]
+FIELDS = ["job_title", "employer", "region", "salary", "publish_date", "education", "employment_type", "description", "detail_url", "crawl_time"]
+# Required fields are those displayed in the public job detail template. Date and
+# employment type are optional because the observed pages do not always provide them.
+REQUIRED_FIELDS = ["job_title", "employer", "region", "salary", "education", "description", "detail_url"]
 LABELS = {
     "employer": ("招聘单位", "用人单位", "单位名称", "招聘企业", "企业名称", "公司名称"),
     "region": ("工作地点", "工作地区", "工作地址", "招聘地点", "地区"),
@@ -38,7 +36,7 @@ LABELS = {
     "education": ("学历要求", "学历"),
     "employment_type": ("工作性质", "用工类型", "职位类型", "招聘类型"),
 }
-SECTION_BOUNDARIES = ("岗位描述", "单位简介", "联系方式", "联 系 人", "温馨提示")
+STOP_LABELS = ("提供住宿", "发布机构", "岗位描述", "单位简介", "联系方式", "联 系 人", "温馨提示", "工作地点", "学历要求", "招聘单位", "工作性质", "薪酬", "工资待遇", "发布日期", "发布时间")
 
 
 @dataclass
@@ -56,78 +54,66 @@ class JobRecord:
 
 
 def clean_text(value: str) -> str:
-    """Normalize HTML text and a few escaped sequences found in site content."""
-    value = value or ""
-    value = value.replace("x5c;n", " ").replace("\\n", " ")
-    value = value.replace("xff0c;", "，").replace("rarr;", "→")
-    value = value.replace("&nbsp;", " ")
+    value = (value or "").replace("x5c;n", " ").replace("\\n", " ")
+    value = value.replace("xff0c;", "，").replace("rarr;", "→").replace("&nbsp;", " ")
     return re.sub(r"\s+", " ", value).strip()
 
 
 def normalized_url(url: str) -> str:
-    parsed = urlparse(url)
-    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, parsed.query, ""))
+    p = urlparse(url)
+    return urlunparse((p.scheme, p.netloc, p.path, p.params, p.query, ""))
 
 
-def same_host(url: str, host: str) -> bool:
-    return (urlparse(url).hostname or "").lower() == host.lower()
-
-
-def make_page_url(url: str, page_number: int) -> str:
-    """Set a site's observed pageNO parameter without discarding filters."""
-    parsed = urlparse(url)
-    params = parse_qsl(parsed.query, keep_blank_values=True)
-    replaced = False
-    updated = []
+def make_page_url(seed_url: str, page_number: int) -> str:
+    p = urlparse(seed_url)
+    params = parse_qsl(p.query, keep_blank_values=True)
+    updated, found = [], False
     for key, value in params:
         if key.lower() == "pageno":
             updated.append((key, str(page_number)))
-            replaced = True
+            found = True
         else:
             updated.append((key, value))
-    if not replaced:
+    if not found:
         updated.append(("pageNO", str(page_number)))
-    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, urlencode(updated), ""))
+    return urlunparse((p.scheme, p.netloc, p.path, p.params, urlencode(updated), ""))
 
 
-def extract_labeled_value(text: str, labels: Tuple[str, ...]) -> str:
-    """Extract one labeled value, stopping at the next known label/section."""
-    every_label = sorted({label for names in LABELS.values() for label in names}, key=len, reverse=True)
-    boundaries = every_label + list(SECTION_BOUNDARIES)
-    boundary_pattern = "|".join(re.escape(label) for label in sorted(set(boundaries), key=len, reverse=True))
-    for label in labels:
-        pattern = re.compile(
-            re.escape(label) + r"\s*[：:]\s*(.*?)\s*(?=(?:" + boundary_pattern + r")\s*[：:]|(?:" + "|".join(re.escape(x) for x in SECTION_BOUNDARIES) + r")|$)",
-            re.IGNORECASE,
-        )
+def extract_value(text: str, labels: Tuple[str, ...]) -> str:
+    """Extract a label's value up to the next metadata/section label."""
+    all_labels = sorted(set(STOP_LABELS + tuple(x for values in LABELS.values() for x in values)), key=len, reverse=True)
+    stop = "|".join(re.escape(x) for x in all_labels)
+    for label in sorted(labels, key=len, reverse=True):
+        pattern = re.compile(r"(?:^|\s)" + re.escape(label) + r"\s*[：:]\s*(.*?)(?=\s*(?:" + stop + r")\s*[：:]|\s*(?:岗位描述|单位简介|联系方式|联\s*系\s*人|温馨提示)|$)")
         match = pattern.search(text)
         if match:
-            value = clean_text(match.group(1)).strip(" ：:，,")
-            if value:
-                return value
+            result = clean_text(match.group(1)).strip(" ：:，,")
+            if result:
+                return result
     return ""
+
+
+def find_salary(text: str) -> str:
+    labeled = extract_value(text, LABELS["salary"])
+    if labeled:
+        return labeled
+    match = re.search(r"(\d+(?:\.\d+)?\s*(?:元|千|万)(?:以上|以下|左右)?\s*(?:/月|/天|/年|每月|每天)?|面议)\s*(?=举报|招聘单位|学历要求)", text[:1500])
+    return clean_text(match.group(1)) if match else ""
 
 
 class JobCrawler:
     def __init__(self, list_url: str, pages: int, delay: float, timeout: int, output: Path):
         self.list_url = normalized_url(list_url)
-        self.host = urlparse(self.list_url).hostname or ""
-        self.pages_limit = max(1, pages)
+        self.host = urlparse(list_url).hostname or ""
+        self.pages_limit = pages
         self.delay = max(1.0, delay)
         self.timeout = timeout
         self.output = output
         self.session = requests.Session()
-        self.session.headers.update({
-            "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.5",
-            "Connection": "keep-alive",
-        })
-        retry = Retry(
-            total=3, connect=3, read=2, status=3, backoff_factor=1.5,
-            status_forcelist=(429, 500, 502, 503, 504),
-            allowed_methods=frozenset(("GET",)), respect_retry_after_header=True,
-        )
+        self.session.headers.update({"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml", "Accept-Language": "zh-CN,zh;q=0.9"})
+        retry = Retry(total=3, connect=3, read=2, status=3, backoff_factor=1.5,
+                      status_forcelist=(429, 500, 502, 503, 504),
+                      allowed_methods=frozenset(("GET",)), respect_retry_after_header=True)
         self.session.mount("http://", HTTPAdapter(max_retries=retry))
         self.session.mount("https://", HTTPAdapter(max_retries=retry))
         self.robots: Optional[RobotFileParser] = None
@@ -138,18 +124,17 @@ class JobCrawler:
         response = self.session.get(robots_url, timeout=self.timeout)
         response.raise_for_status()
         parser = RobotFileParser()
-        parser.set_url(robots_url)
         parser.parse(response.text.splitlines())
         self.robots = parser
         if not parser.can_fetch(USER_AGENT, self.list_url):
-            raise PermissionError(f"robots.txt disallows the list URL: {self.list_url}")
-        print(f"robots.txt checked: {robots_url}; list URL is allowed for this User-Agent")
+            raise PermissionError(f"robots.txt disallows list URL: {self.list_url}")
+        print(f"robots.txt checked: {robots_url}; list URL is allowed")
 
-    def allowed_by_robots(self, url: str) -> bool:
+    def allowed(self, url: str) -> bool:
         return self.robots is not None and self.robots.can_fetch(USER_AGENT, url)
 
     def get(self, url: str) -> Optional[requests.Response]:
-        if not self.allowed_by_robots(url):
+        if not self.allowed(url):
             print(f"Skip (disallowed by robots.txt): {url}")
             return None
         try:
@@ -162,216 +147,167 @@ class JobCrawler:
             print(f"Request failed: {url}: {exc}", file=sys.stderr)
             return None
 
-    @staticmethod
-    def _anchor_is_pagination(anchor) -> bool:
-        text = clean_text(anchor.get_text(" ", strip=True)).lower()
-        rel = " ".join(anchor.get("rel", [])).lower()
-        if "next" in rel or "下一页" in text or "下页" in text or text in {">", ">>", "›", "»"}:
-            return True
-        parent = anchor
-        for _ in range(4):
-            if parent is None:
-                break
-            marker = " ".join(parent.get("class", [])).lower() + " " + str(parent.get("id", "")).lower()
-            if any(word in marker for word in ("page", "pagination", "pager", "分页")):
-                return True
-            parent = parent.parent
-        query_keys = {key.lower() for key in parse_qs(urlparse(anchor.get("href", "")).query)}
-        return bool(query_keys.intersection({"page", "p", "pageno", "pagenum", "currentpage"})) and (text.isdigit() or text == "next")
-
-    def parse_list(self, html: str, current_url: str) -> Tuple[List[Tuple[str, str]], List[str]]:
+    def parse_list(self, html: str, current_url: str) -> List[Tuple[str, str]]:
         soup = BeautifulSoup(html, "html.parser")
-        details: Dict[str, str] = {}
-        pages: List[str] = []
-        current_path = urlparse(current_url).path.rstrip("/")
-        for anchor in soup.select("a[href]"):
-            href = anchor.get("href", "").strip()
+        found: Dict[str, str] = {}
+        for a in soup.select("a[href]"):
+            href = a.get("href", "").strip()
             if not href or href.lower().startswith(("javascript:", "mailto:", "tel:")):
                 continue
-            absolute = normalized_url(urljoin(current_url, href))
-            if not same_host(absolute, self.host):
+            url = normalized_url(urljoin(current_url, href))
+            if (urlparse(url).hostname or "").lower() != self.host.lower():
                 continue
-            title = clean_text(anchor.get_text(" ", strip=True))
-            if self._anchor_is_pagination(anchor):
-                if absolute != normalized_url(current_url):
-                    pages.append(absolute)
+            path = urlparse(url).path.lower()
+            # Keep only observed job-detail routes, avoiding site-wide navigation links.
+            if "showwlzpgw" not in path and "/htmls/cb21gwpages/" not in path:
                 continue
-            parsed = urlparse(absolute)
-            if parsed.path.rstrip("/") == current_path:
-                continue
-            if len(title) < 2 or title.lower() in {"详情", "查看", "查看详情", "更多", "more"}:
-                continue
-            if any(x in " ".join(anchor.get("class", [])).lower() for x in ("nav", "menu", "logo")):
-                continue
-            details.setdefault(absolute, title)
-        return list(details.items()), list(dict.fromkeys(pages))
+            title = clean_text(a.get_text(" ", strip=True))
+            if len(title) > 1:
+                found.setdefault(url, title)
+        return list(found.items())
 
     @staticmethod
     def parse_detail(html: str, url: str, fallback_title: str) -> JobRecord:
         soup = BeautifulSoup(html, "html.parser")
         for node in soup.select("script, style, noscript, nav, footer"):
             node.decompose()
-        full_text = clean_text(soup.get_text(" ", strip=True))
-
-        found = {field: extract_labeled_value(full_text, labels) for field, labels in LABELS.items()}
+        text = clean_text(soup.get_text(" ", strip=True))
+        values = {field: extract_value(text, labels) for field, labels in LABELS.items()}
 
         description = ""
-        description_match = re.search(r"岗位描述\s*(.*?)(?=单位简介|联系方式|联\s*系\s*人|$)", full_text)
-        if description_match:
-            description = clean_text(description_match.group(1))
-        if not description:
-            for selector in (".job-content", ".job-detail", ".content", "article", "main"):
-                node = soup.select_one(selector)
-                if node:
-                    candidate = clean_text(node.get_text(" ", strip=True))
-                    if len(candidate) > 30:
-                        description = candidate
-                        break
+        match = re.search(r"岗位描述\s*(.*?)(?=\s*单位简介|\s*联系方式|\s*联\s*系\s*人|$)", text)
+        if match:
+            description = clean_text(match.group(1))
 
-        # On this site the breadcrumb/title area contains employer followed by
-        # position name. Avoid using the generic document title as the job title.
         title = ""
-        for selector in ("h1", ".job-name", ".position-name", ".job-title", ".post-title"):
-            node = soup.select_one(selector)
-            if node:
-                candidate = clean_text(node.get_text(" ", strip=True))
-                if candidate and candidate not in {"中国公共招聘网", "中国公共招聘网_招聘岗位", "招聘岗位"}:
+        breadcrumb = re.search(r"招聘岗位\s*[>＞]\s*(.*?)\s*温馨提示", text)
+        if breadcrumb:
+            crumb = clean_text(breadcrumb.group(1))
+            employer = values.get("employer", "")
+            if employer and crumb.startswith(employer):
+                crumb = clean_text(crumb[len(employer):])
+            # Breadcrumb may contain employer + job + surrounding labels; prefer job title before salary/report labels.
+            crumb = re.split(r"\s*(?:\d+(?:\.\d+)?\s*(?:元|千|万)|面议|举报)\s*", crumb)[0].strip()
+            title = crumb
+        if not title:
+            for selector in ("h1", ".job-name", ".job-title", ".position-name"):
+                node = soup.select_one(selector)
+                candidate = clean_text(node.get_text(" ", strip=True)) if node else ""
+                if candidate and candidate not in ("中国公共招聘网", "招聘岗位"):
                     title = candidate
                     break
-        breadcrumb_match = re.search(r"招聘岗位\s*[>＞]\s*(.*?)\s*温馨提示", full_text)
-        if breadcrumb_match:
-            breadcrumb_title = clean_text(breadcrumb_match.group(1))
-            if found.get("employer") and breadcrumb_title.startswith(found["employer"]):
-                breadcrumb_title = clean_text(breadcrumb_title[len(found["employer"]):])
-            if breadcrumb_title:
-                title = breadcrumb_title
-        if not title:
-            title = clean_text(fallback_title)
-
-        # The public job detail page may show pay immediately before 举报 rather
-        # than under a labeled table field (e.g. "7000元以上/月 举报").
-        salary = found.get("salary", "")
-        if not salary:
-            heading = full_text[: min(len(full_text), 1200)]
-            salary_match = re.search(r"(\d+(?:\.\d+)?\s*(?:元|千|万)(?:以上|以下|左右)?(?:\s*(?:/月|/天|/年|每月|每天))?|面议)\s*(?=举报|招聘单位|学历要求)", heading)
-            if salary_match:
-                salary = clean_text(salary_match.group(1))
+        title = title or clean_text(fallback_title)
 
         return JobRecord(
             job_title=title,
-            employer=found.get("employer", ""),
-            region=found.get("region", ""),
-            salary=salary,
-            publish_date=found.get("publish_date", ""),
-            education=found.get("education", ""),
-            employment_type=found.get("employment_type", ""),
+            employer=values.get("employer", ""),
+            region=values.get("region", ""),
+            salary=find_salary(text),
+            publish_date=values.get("publish_date", ""),
+            education=values.get("education", ""),
+            employment_type=values.get("employment_type", ""),
             description=description[:8000],
             detail_url=url,
             crawl_time=datetime.now().astimezone().isoformat(timespec="seconds"),
         )
 
     def connect_mongodb(self) -> None:
-        uri = os.getenv("MONGO_URI", "mongodb://127.0.0.1:27017/")
         try:
             from pymongo import MongoClient
-            client = MongoClient(uri, serverSelectionTimeoutMS=2500)
+            client = MongoClient(os.getenv("MONGO_URI", "mongodb://127.0.0.1:27017/"), serverSelectionTimeoutMS=2500)
             client.admin.command("ping")
             self.mongo_collection = client["job_project"]["public_recruitment"]
             print("MongoDB connected: job_project.public_recruitment")
         except Exception as exc:
-            print(f"MongoDB unavailable; will save CSV/JSON only ({exc})")
+            print(f"MongoDB unavailable; CSV/JSON only ({exc})")
 
     def store(self, records: Iterable[JobRecord]) -> None:
         self.output.mkdir(parents=True, exist_ok=True)
-        rows = [asdict(record) for record in records]
-        csv_path = self.output / "job_records.csv"
-        json_path = self.output / "job_records.json"
-        with csv_path.open("w", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.DictWriter(handle, fieldnames=FIELDS)
+        rows = [asdict(x) for x in records]
+        with (self.output / "job_records.csv").open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=FIELDS)
             writer.writeheader()
             writer.writerows(rows)
-        json_path.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+        (self.output / "job_records.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
         if self.mongo_collection is not None and rows:
             try:
                 from pymongo import UpdateOne
-                operations = [UpdateOne({"detail_url": row["detail_url"]}, {"$set": row}, upsert=True) for row in rows]
-                self.mongo_collection.bulk_write(operations, ordered=False)
+                self.mongo_collection.bulk_write([UpdateOne({"detail_url": r["detail_url"]}, {"$set": r}, upsert=True) for r in rows], ordered=False)
             except Exception as exc:
-                print(f"MongoDB write failed; CSV/JSON are available ({exc})", file=sys.stderr)
-        print(f"Saved {len(rows)} records to {csv_path} and {json_path}")
+                print(f"MongoDB write failed ({exc})", file=sys.stderr)
+        print(f"Saved {len(rows)} unique records to {self.output / 'job_records.csv'} and job_records.json")
         if rows:
-            for fields, label in ((CONTENT_FIELDS, "Core field completeness"), (FIELDS, "All-column completeness")):
-                populated = sum(bool(row[field]) for row in rows for field in fields)
-                possible = len(rows) * len(fields)
-                print(f"{label}: {populated / possible:.1%} ({populated}/{possible})")
+            total = len(rows) * len(REQUIRED_FIELDS)
+            present = sum(bool(str(r.get(f, "")).strip()) for r in rows for f in REQUIRED_FIELDS)
+            rate = present / total
+            print(f"Required-field completeness: {rate:.1%} ({present}/{total}); target >= 90%: {'PASS' if rate >= .9 else 'NOT MET'}")
+            for f in REQUIRED_FIELDS:
+                n = sum(bool(str(r.get(f, "")).strip()) for r in rows)
+                print(f"  {f}: {n}/{len(rows)} ({n/len(rows):.1%})")
+            print("Optional fields (publish_date, employment_type) are reported separately and are not fabricated when absent.")
 
     def run(self) -> List[JobRecord]:
         self.check_robots()
         self.connect_mongodb()
-        queue = [self.list_url]
-        seen_pages: Set[str] = set()
+        page_no = 1
+        query = dict(parse_qsl(urlparse(self.list_url).query, keep_blank_values=True))
+        try:
+            page_no = int(next((v for k, v in parse_qsl(urlparse(self.list_url).query, keep_blank_values=True) if k.lower() == "pageno"), "1"))
+        except ValueError:
+            page_no = 1
+        seed_page = page_no
         seen_details: Dict[str, str] = {}
-        page_no_mode = any(key.lower() == "pageno" for key, _ in parse_qsl(urlparse(self.list_url).query, keep_blank_values=True))
-
-        while queue and len(seen_pages) < self.pages_limit:
-            page_url = queue.pop(0)
-            if page_url in seen_pages:
-                continue
-            seen_pages.add(page_url)
-            print(f"[{len(seen_pages)}/{self.pages_limit}] List page: {page_url}")
+        page_fingerprints: List[Set[str]] = []
+        for index in range(self.pages_limit):
+            requested_page = seed_page + index
+            page_url = make_page_url(self.list_url, requested_page)
+            print(f"[{index+1}/{self.pages_limit}] List page requested pageNO={requested_page}: {page_url}")
             response = self.get(page_url)
             if response is None:
                 continue
-            details, next_pages = self.parse_list(response.text, response.url)
-            print(f"  Found {len(details)} candidate detail links and {len(next_pages)} pagination links")
-            for detail_url, title in details:
-                seen_details.setdefault(detail_url, title)
-
-            # The observed public listing uses pageNO=1, while its paging links
-            # are not always exposed as ordinary anchors in the returned HTML.
-            # Only synthesize this sequence when the user supplied pageNO=... .
-            page_query = parse_qs(urlparse(page_url).query)
-            current_page_no = int(page_query.get("pageNO", page_query.get("pageno", ["1"]))[0]) if page_no_mode else 1
-            candidates = list(next_pages)
-            if page_no_mode and len(seen_pages) < self.pages_limit:
-                candidates.append(make_page_url(page_url, current_page_no + 1))
-            for next_url in candidates:
-                if len(seen_pages) + len(queue) >= self.pages_limit:
-                    break
-                if next_url not in seen_pages and next_url not in queue and self.allowed_by_robots(next_url):
-                    queue.append(next_url)
-            time.sleep(random.uniform(self.delay, self.delay + 0.8))
-
-        if len(seen_pages) < self.pages_limit and not queue:
-            print("Pagination links ended before the requested page count; no additional pages were available.")
+            current_url = response.url
+            links = self.parse_list(response.text, current_url)
+            keys = {urlparse(u).query or urlparse(u).path for u, _ in links}
+            prior = set().union(*page_fingerprints) if page_fingerprints else set()
+            new_count = len(keys - prior)
+            page_fingerprints.append(keys)
+            print(f"  Candidate details: {len(links)}; new vs earlier pages: {new_count}")
+            if index and keys and keys == page_fingerprints[index - 1]:
+                print("  WARNING: this page has the same detail-link set as the previous page; pageNO may be ignored by the server.")
+            for url, title in links:
+                seen_details.setdefault(url, title)
+            time.sleep(random.uniform(self.delay, self.delay + 0.6))
 
         records: List[JobRecord] = []
-        for index, (detail_url, fallback_title) in enumerate(seen_details.items(), start=1):
-            if not self.allowed_by_robots(detail_url):
-                print(f"Skip disallowed detail URL: {detail_url}")
+        for idx, (url, title) in enumerate(seen_details.items(), 1):
+            if not self.allowed(url):
+                print(f"Skip disallowed detail URL: {url}")
                 continue
-            print(f"Detail {index}/{len(seen_details)}: {detail_url}")
-            response = self.get(detail_url)
+            print(f"Detail {idx}/{len(seen_details)}: {url}")
+            response = self.get(url)
             if response is not None:
-                records.append(self.parse_detail(response.text, response.url, fallback_title))
-            time.sleep(random.uniform(self.delay, self.delay + 0.8))
+                records.append(self.parse_detail(response.text, response.url, title))
+            time.sleep(random.uniform(self.delay, self.delay + 0.6))
         self.store(records)
-        print(f"Listing pages visited: {len(seen_pages)}")
+        unique_pages = len({frozenset(x) for x in page_fingerprints if x})
+        print(f"Listing pages requested: {self.pages_limit}; distinct non-empty page link sets: {unique_pages}; unique details: {len(records)}")
+        if self.pages_limit >= 5 and len(records) < 100:
+            print("NOTE: five pages were requested, but repeated page content means this is fewer than 100 unique records. Do not report 100 records.")
         return records
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Polite crawler for public recruitment listings")
-    parser.add_argument("--list-url", default=DEFAULT_LIST_URL, help="verified public listing page URL")
-    parser.add_argument("--pages", type=int, default=5, help="maximum number of listing pages (default: 5)")
-    parser.add_argument("--delay", type=float, default=2.0, help="minimum delay between requests, seconds (minimum 1)")
-    parser.add_argument("--timeout", type=int, default=20, help="request timeout in seconds")
-    parser.add_argument("--output", type=Path, default=Path("data"), help="output directory")
+    parser.add_argument("--list-url", default=DEFAULT_LIST_URL, help="verified public listing URL with pageNO parameter")
+    parser.add_argument("--pages", type=int, default=5, help="maximum sequential pages to inspect (default 5)")
+    parser.add_argument("--delay", type=float, default=2.0, help="minimum delay in seconds (minimum 1)")
+    parser.add_argument("--timeout", type=int, default=20)
+    parser.add_argument("--output", type=Path, default=Path("data"))
     args = parser.parse_args()
-    if args.pages < 1:
-        parser.error("--pages must be at least 1")
-    if not urlparse(args.list_url).scheme.startswith("http"):
-        parser.error("--list-url must be an HTTP(S) URL")
+    if args.pages < 1 or args.pages > 100:
+        parser.error("--pages must be between 1 and 100")
+    if urlparse(args.list_url).scheme not in ("http", "https"):
+        parser.error("--list-url must use HTTP or HTTPS")
     try:
         JobCrawler(args.list_url, args.pages, args.delay, args.timeout, args.output).run()
     except (PermissionError, requests.RequestException, ValueError) as exc:

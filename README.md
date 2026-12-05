@@ -1,62 +1,29 @@
 # 中国公共招聘网招聘信息采集与分析
 
-面向 Python 3.9+、可在 PyCharm 中运行的课程项目。程序从招聘岗位列表页发现详情链接与分页链接，低频抓取公开页面，解析字段并导出 CSV/JSON；配置 MongoDB 后同步入库。`analyze.py` 可对 CSV 做基础统计，并在安装 matplotlib 后生成图表。
+Python 3.9+ 项目，可在 PyCharm 中运行。抓取公开列表页和详情页，检查 robots.txt、设置请求间隔与重试，输出 CSV/JSON 并可选存入本机 MongoDB；`analyze.py` 输出字段质量统计和中文图表。
 
-> **合规与可复现说明**：首次运行会读取网站当前 `robots.txt`，无法读取时采取失败关闭（不继续抓取）；不绕过登录、验证码、访问控制或限流。请先核对网站 robots 规则及服务条款，仅采集公开且允许访问的信息。设置较低页数并遵守访问间隔。网站 HTML、分页方式可能变化，本项目会从实际列表页链接识别分页，不硬编码未经验证的页码参数；运行前需确认列表页和解析字段适用于当日页面。仅用于课程学习，不收集个人敏感信息，不将结果用于商业用途。
+## 运行
 
-## 项目结构
-
-```text
-crawler.py           抓取列表页、详情页，解析并保存数据
-analyze.py           CSV 数据统计与可视化
-requirements.txt     Python 依赖
-.env.example         MongoDB 配置示例
- data/               运行后生成 CSV、JSON 和图表
+```powershell
+python -m pip install -r requirements.txt
+python crawler.py --list-url "http://job.mohrss.gov.cn/cjobs/lkysudiZ?pageNO=1&GJ=&job=" --pages 5
+python analyze.py
 ```
 
-## PyCharm 运行
+每页抓取之间至少等待 2 秒。`--pages` 是最多检查的页数（1–100）。脚本逐页递增已观察到的 `pageNO`，打印每页候选详情链接数、新增详情链接数，并检测连续页是否返回完全相同的岗位链接集合。只对唯一详情 URL 请求详情页，避免重复请求。**访问了五个页码不代表五页内容不同**；以输出的 unique detail 数及 distinct page link sets 为准。如网站忽略 `pageNO` 或不同页重复，程序会明确提示，不会虚报记录数。若页面没有更多公开岗位，可在报告中如实说明站点当次数据和限制，不应编造记录或绕过访问限制。
 
-1. 克隆或下载仓库，在 PyCharm 中打开项目目录。
-2. 配置 Python 3.9 或以上解释器。
-3. 在 PyCharm Terminal 安装依赖：
+输出位于 `data/job_records.csv`、`data/job_records.json`，图表位于 `data/region_counts.png`、`data/education_counts.png`。如 CSV 被 Excel 打开导致 Permission denied，请关闭 Excel 后重跑，或使用 `--output data_run2`。
 
-   ```bash
-   python -m pip install -r requirements.txt
-   ```
+## 字段与完整率
 
-4. 先小规模验证网站当前页面和 robots 规则：
+字段：岗位名称、用人单位、地点、薪酬、发布日期、学历、工作性质、岗位描述、详情链接、采集时间。根据当前详情页模板，将岗位名称、用人单位、地点、薪酬、学历、岗位描述、详情链接设为必填统计字段；发布日期及工作性质可能未在每条公开页展示，作为可选字段单独统计。缺失信息保留为空，不编造。程序逐字段输出必填字段完整率并标记是否达到 90%；如果未达标，请如实报告并检查源页面，不要声称满足要求。
 
-   ```bash
-   python crawler.py --pages 1
-   ```
+字段值通过字段标签和下一字段/章节边界解析；岗位描述截止于“单位简介”或“联系方式”，避免把联系信息混入描述。网站 DOM 变化时应抽查 CSV 与详情页并调整标签边界。
 
-   成功后可增加页数（默认 5）：
+## MongoDB
 
-   ```bash
-   python crawler.py --pages 5
-   ```
+需运行 MongoDB Community Server。本机默认连接 `mongodb://127.0.0.1:27017/`，写入 `job_project.public_recruitment`，以 `detail_url` upsert。未连接时 CSV/JSON 仍可保存。可设置 `MONGO_URI` 环境变量。
 
-5. 统计和绘图：
+## 合规
 
-   ```bash
-   python analyze.py
-   ```
-
-也可在 PyCharm 的 Run/Debug Configurations 中将上述命令参数填入 **Parameters**。
-
-## MongoDB（可选配置）
-
-需要 MongoDB Community Server 在本机运行，默认连接 `mongodb://127.0.0.1:27017/`，写入 `job_project.public_recruitment` 集合，按 `detail_url` 去重更新。未安装/未启动 MongoDB 时程序会明确提示并继续保存 CSV、JSON。可通过环境变量更改连接地址：
-
-- Windows PowerShell：`$env:MONGO_URI="mongodb://127.0.0.1:27017/"`
-- macOS/Linux：`export MONGO_URI="mongodb://127.0.0.1:27017/"`
-
-## 输出字段
-
-`job_title`（岗位名称）、`employer`（用人单位）、`region`（工作地点）、`salary`（薪酬）、`publish_date`（发布日期）、`education`（学历要求）、`employment_type`（用工类型）、`description`（岗位正文）、`detail_url`、`crawl_time`。具体字段取决于网站页面实际公开内容；缺失字段留空，程序不会臆造数据。列表页和详情页的 DOM 变更可能需要调整 `crawler.py` 中的解析规则。
-
-默认列表地址：`http://job.mohrss.gov.cn/cjobs/jobinfolist/listJobinfolistIndex`。如网站调整入口，可通过 `--list-url` 指定经人工确认的公开列表页。
-
-## 数据质量与报告
-
-抓取完成后查看终端中的记录数、字段完整率与 CSV。`analyze.py` 输出岗��地区/发布日期统计和字段完整率；如果数据条数不足 100，应在报告中如实说明实际访问页数、站点当前分页情况、失败原因及解析字段适用性，不要伪报采集量。数据为特定日期的公开页面快照，报告中应注明采集日期、运行参数和 robots 检查结果。
+每次抓取先检查目标站点 robots.txt；不能读取规则时程序停止。仅采集允许访问的公开页面，低频访问，不绕过验证码、登录、限流或其他访问控制。数据仅用于课程学习；注意保护详情页中的联系人和联系方式，报告/截图避免公开个人信息。抓取时间、页数和真实唯一记录数应在报告中记录。
