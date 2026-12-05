@@ -15,9 +15,8 @@ def read_rows(path: Path):
         return list(csv.DictReader(handle))
 
 
-def configure_chinese_font():
+def configure_chinese_font(matplotlib):
     """Use an installed CJK font when available (Windows, macOS, or Linux)."""
-    import matplotlib
     from matplotlib import font_manager
     candidates = [
         ("C:/Windows/Fonts/msyh.ttc", "Microsoft YaHei"),
@@ -29,10 +28,13 @@ def configure_chinese_font():
     ]
     for path, name in candidates:
         if Path(path).exists():
-            font_manager.fontManager.addfont(path)
-            matplotlib.rcParams["font.family"] = font_manager.FontProperties(fname=path).get_name()
-            matplotlib.rcParams["axes.unicode_minus"] = False
-            return True
+            try:
+                font_manager.fontManager.addfont(path)
+                matplotlib.rcParams["font.family"] = font_manager.FontProperties(fname=path).get_name()
+                matplotlib.rcParams["axes.unicode_minus"] = False
+                return True
+            except (OSError, RuntimeError):
+                pass
         try:
             font_manager.findfont(name, fallback_to_default=False)
             matplotlib.rcParams["font.sans-serif"] = [name]
@@ -87,8 +89,13 @@ def main() -> int:
             print(f"  {month}: {count}")
 
     try:
+        # Force a non-interactive renderer before importing pyplot. This avoids
+        # Tkinter/Tcl initialization on Windows and is sufficient for saving PNGs.
+        import matplotlib
+        matplotlib.use("Agg", force=True)
         import matplotlib.pyplot as plt
-        has_cjk = configure_chinese_font()
+
+        has_cjk = configure_chinese_font(matplotlib)
         if not has_cjk:
             print("WARNING: no Chinese font found; install Microsoft YaHei/SimHei or Noto Sans CJK to render Chinese chart labels.")
         args.output.mkdir(parents=True, exist_ok=True)
